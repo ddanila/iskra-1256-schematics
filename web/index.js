@@ -1315,7 +1315,15 @@ function initOcrEditor() {
   document.querySelector('#ocr-edit-block').addEventListener('click', () => editBlock(hoverIndex));
   document.querySelector('#ocr-copy-block').addEventListener('click', duplicateBlock);
   document.querySelector('#ocr-delete-block').addEventListener('click', deleteBlock);
-  document.querySelector('#ocr-form').addEventListener('submit', submitBlock);
+  const form = document.querySelector('#ocr-form');
+  form.addEventListener('submit', submitBlock);
+  ocrInput.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+
+    event.preventDefault();
+    if (!event.repeat) form.requestSubmit();
+  });
   ocrInput.addEventListener('input', () => {
     ocrInput.setCustomValidity('');
     syncUnloadWarning();
