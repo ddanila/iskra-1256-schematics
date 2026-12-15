@@ -61,20 +61,24 @@ button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
   background: white;
 }
 
-#search-form.scrolled::after {
+#search-form::after {
   content: "";
   position: absolute;
   top: 100%;
   inset-inline: 0;
   height: 8px;
   background: linear-gradient(to bottom, rgb(0 0 0 / 14%), transparent);
+  opacity: 0;
   pointer-events: none;
 }
+
+#search-form.scrolled::after { opacity: 1; }
 
 .search-field:focus-within { border-color: var(--ink); }
 
 @media (prefers-reduced-motion: no-preference) {
   .search-field { transition: border-color 150ms ease; }
+  #search-form::after { transition: opacity 150ms ease; }
 }
 
 .search-field svg {
