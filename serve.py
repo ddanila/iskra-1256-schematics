@@ -382,7 +382,12 @@ def _file_revision(stat):
 
 
 def _ocr_segments(document):
-    payload = json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    payload = json.dumps(
+        document,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
     if len(payload) > _LIMIT:
         raise ValueError("OCR document exceeds size limit")
 
@@ -393,6 +398,7 @@ def _ocr_segments(document):
 
     part_size = 65535 - 2 - _PART_HEADER.size
     count = (len(payload) + part_size - 1) // part_size
+
     for index in range(count):
         part = payload[index * part_size:(index + 1) * part_size]
         segment = _PART_HEADER.pack(_MAGIC, 1, codec, index, count) + part
@@ -428,7 +434,9 @@ def write_ocr(path, blocks, expected_revision):
                         output.write(_read_exact(source, end - start))
 
                 output.writelines(segments)
+                # The source is at the start of the image data. Copy it without re-encoding.
                 copyfileobj(source, output)
+
                 os.fchmod(output.fileno(), S_IMODE(original.st_mode))
                 output.flush()
                 os.fsync(output.fileno())
@@ -800,6 +808,8 @@ def _save_ocr(key, data):
 
     with _OCR_LOCK:
         revision = write_ocr(path, encoded_blocks, revision)
+
+        # Search highlights refer to block indices, which may change after an edit.
         ocr_blocks.cache_clear()
         search_index.cache_clear()
         term_matches.cache_clear()
