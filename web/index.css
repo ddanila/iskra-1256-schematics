@@ -515,6 +515,10 @@ button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
   stroke: var(--ocr-blue);
   opacity: 1;
 }
+.editing-ocr .ocr-uncertain > svg:first-child {
+  fill: rgb(190 55 55 / 11%);
+  stroke: #b83e3e;
+}
 .editing-ocr #viewport:not(.dragging) .text-block:hover > svg:first-child,
 .editing-ocr .text-block:focus-visible > svg:first-child { stroke-width: 2px; }
 .editing-ocr .text-block:has(.ocr-preview-text) { background: white; }

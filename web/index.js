@@ -220,6 +220,7 @@ function renderTextLayer(blocks, width, height) {
     const block = document.createElement('button');
     block.type = 'button';
     block.className = 'text-block';
+    block.classList.toggle('ocr-uncertain', text.includes('?'));
     block.dataset.ocrIndex = index;
     ocrBlocksByIndex.set(block.dataset.ocrIndex, block);
     block.setAttribute('aria-label', text.trim() ? text : 'Пустая рамка OCR');
