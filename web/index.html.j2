@@ -74,6 +74,23 @@
           </div>
           <select id="variant" aria-label="Вариант схемы" hidden></select>
         </div>
+        <div class="controls editor-entry">
+          <button id="edit-ocr" type="button" aria-label="Редактировать OCR" aria-keyshortcuts="E У" title="Редактировать OCR (E / У)" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16-1 5 5-1L21 7l-4-4L4 16Zm10-10 4 4"/></svg>
+            <kbd aria-hidden="true">E</kbd>
+          </button>
+        </div>
+        <div id="ocr-toolbar" role="group" aria-label="Редактор OCR" hidden>
+          <button id="ocr-preview" type="button" aria-pressed="false" aria-keyshortcuts="R К" title="Переключить оригинал и OCR (R / К)">
+            <span id="ocr-preview-label">Оригинал</span> <kbd aria-hidden="true">R</kbd>
+          </button>
+          <button id="ocr-draw" type="button" aria-pressed="false" aria-keyshortcuts="C С" title="Режим рисования (C / С)">
+            Добавить рамку <kbd aria-hidden="true">C</kbd>
+          </button>
+          <button id="ocr-save" type="button" aria-keyshortcuts="S Ы" title="Сохранить (S / Ы)" disabled>Сохранить <kbd aria-hidden="true">S</kbd></button>
+          <button id="ocr-exit" type="button" aria-keyshortcuts="Escape" title="Выйти (Esc). Сохранить и выйти: E / У">Выйти <kbd aria-hidden="true">Esc</kbd></button>
+          <p id="ocr-status" role="status" hidden></p>
+        </div>
         <div class="controls" role="group" aria-label="Масштаб">
           <button id="zoom-in" type="button" aria-label="Приблизить" title="Приблизить" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
@@ -86,6 +103,24 @@
           </button>
         </div>
       </div>
+      <div id="ocr-tools" hidden>
+        <p id="ocr-hover-text"></p>
+        <div id="ocr-original" aria-label="Фрагмент оригинала" role="img" hidden><img alt="" draggable="false"></div>
+        <div class="ocr-actions">
+          <button id="ocr-edit-block" type="button">Изменить</button>
+          <button id="ocr-delete-block" type="button">Удалить</button>
+        </div>
+      </div>
+      <dialog id="ocr-dialog" aria-labelledby="ocr-dialog-title">
+        <form id="ocr-form">
+          <label id="ocr-dialog-title" for="ocr-input">Текст OCR</label>
+          <textarea id="ocr-input" rows="5" required></textarea>
+          <div class="ocr-actions">
+            <button id="ocr-cancel" type="button">Отмена</button>
+            <button type="submit">Применить</button>
+          </div>
+        </form>
+      </dialog>
     </section>
   </main>
 </body>

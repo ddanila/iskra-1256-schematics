@@ -10,6 +10,7 @@
 # ///
 
 import json
+import os
 import re
 import struct
 import zlib
@@ -18,15 +19,22 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from functools import cache, lru_cache, partial
 from hashlib import blake2s
+from ipaddress import ip_address
 from mimetypes import guess_type
 from pathlib import Path
+from shutil import copyfileobj
+from stat import S_IMODE
+from tempfile import NamedTemporaryFile
+from threading import Lock
 from unicodedata import normalize as unicode_normalize
+from urllib.parse import urlsplit
 
 import uvicorn
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from rapidfuzz import process
 from rapidfuzz.distance import DamerauLevenshtein
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.middleware.gzip import GZipMiddleware
@@ -197,6 +205,8 @@ ids_by_filename = {name: ids[0] for name, ids in filename_ids.items() if len(ids
 _MAGIC = b"ISKRAOCR"
 _PART_HEADER = struct.Struct(">8sBBHH")
 _LIMIT = 16 * 1024 * 1024
+_OCR_SCALE = 10000
+_OCR_LOCK = Lock()
 
 
 def _read_exact(stream, size):
@@ -206,15 +216,12 @@ def _read_exact(stream, size):
     return data
 
 
-def _read_payload(stream):
+def _jpeg_header(stream):
     if _read_exact(stream, 2) != b"\xff\xd8":
         raise ValueError("missing JPEG SOI")
 
-    parts = {}
-    container = None
-    total_size = 0
-
     while True:
+        start = stream.tell()
         if _read_exact(stream, 1) != b"\xff":
             raise ValueError("expected JPEG marker")
         marker = _read_exact(stream, 1)[0]
@@ -222,8 +229,10 @@ def _read_payload(stream):
             marker = _read_exact(stream, 1)[0]
 
         if marker in (0xDA, 0xD9):  # SOS or EOI; never scan image data.
-            break
+            stream.seek(start)
+            return
         if marker == 0x01:  # TEM has no length field.
+            yield marker, b"", start, stream.tell()
             continue
         if marker < 0xC0 or 0xD0 <= marker <= 0xD8:
             raise ValueError("invalid JPEG header marker")
@@ -232,7 +241,20 @@ def _read_payload(stream):
         if length < 2:
             raise ValueError("invalid JPEG segment length")
         segment = _read_exact(stream, length - 2)
-        if marker != 0xEF or not segment.startswith(_MAGIC):
+        yield marker, segment, start, stream.tell()
+
+
+def _is_ocr_segment(marker, segment):
+    return marker == 0xEF and segment.startswith(_MAGIC)
+
+
+def _read_payload(stream):
+    parts = {}
+    container = None
+    total_size = 0
+
+    for marker, segment, _, _ in _jpeg_header(stream):
+        if not _is_ocr_segment(marker, segment):
             continue
 
         if len(segment) < _PART_HEADER.size:
@@ -284,7 +306,7 @@ def _invalid_constant(token):
     raise ValueError(f"invalid JSON constant: {token}")
 
 
-def _parse_blocks(payload):
+def _parse_ocr_document(payload):
     data = json.loads(
         payload.decode("utf-8"),
         object_pairs_hook=_unique_object,
@@ -309,21 +331,32 @@ def _parse_blocks(payload):
     if not isinstance(blocks, list):
         raise ValueError("invalid OCR block list")
 
-    result = []
     for block in blocks:
         if not isinstance(block, list) or len(block) != 5:
             raise ValueError("invalid OCR block")
-        x0, y0, x1, y1, text = block
-        bbox = block[:4]
-        if (
-            any(type(coord) is not int for coord in bbox)
-            or not (0 <= x0 < x1 <= 10000 and 0 <= y0 < y1 <= 10000)
-            or not isinstance(text, str)
-        ):
-            raise ValueError("invalid OCR block bounds or text")
-        text.encode("utf-8")
-        result.append({"text": text, "bbox": bbox})
-    return result
+        _validate_ocr_block(block[:4], block[4])
+
+    return data
+
+
+def _validate_ocr_block(bbox, text):
+    if (
+        not isinstance(text, str)
+        or not isinstance(bbox, list)
+        or len(bbox) != 4
+        or any(type(coord) is not int for coord in bbox)
+    ):
+        raise ValueError("invalid OCR block bounds or text")
+
+    left, top, right, bottom = bbox
+    if not (0 <= left < right <= _OCR_SCALE and 0 <= top < bottom <= _OCR_SCALE):
+        raise ValueError("invalid OCR block bounds")
+
+    text.encode("utf-8")
+
+
+def _document_blocks(document):
+    return [{"text": block[4], "bbox": block[:4]} for block in document["b"]]
 
 
 def read_blocks(path):
@@ -333,11 +366,81 @@ def read_blocks(path):
     Bounding boxes are kept in the original 0..10000 coordinate space.
     """
     try:
-        with open(path, "rb") as stream:
-            payload = _read_payload(stream)
-        return [] if payload is None else _parse_blocks(payload)
+        return _read_ocr_blocks(path)
     except (OSError, ValueError, RecursionError, zlib.error):
         return []
+
+
+def _read_ocr_blocks(path):
+    with open(path, "rb") as stream:
+        payload = _read_payload(stream)
+    return [] if payload is None else _document_blocks(_parse_ocr_document(payload))
+
+
+def _file_revision(stat):
+    return f"{stat.st_dev:x}-{stat.st_ino:x}-{stat.st_size:x}-{stat.st_mtime_ns:x}-{stat.st_ctime_ns:x}"
+
+
+def _ocr_segments(document):
+    payload = json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    if len(payload) > _LIMIT:
+        raise ValueError("OCR document exceeds size limit")
+
+    compressed = zlib.compress(payload)
+    codec = int(len(compressed) < len(payload))
+    if codec:
+        payload = compressed
+
+    part_size = 65535 - 2 - _PART_HEADER.size
+    count = (len(payload) + part_size - 1) // part_size
+    for index in range(count):
+        part = payload[index * part_size:(index + 1) * part_size]
+        segment = _PART_HEADER.pack(_MAGIC, 1, codec, index, count) + part
+        yield b"\xff\xef" + (len(segment) + 2).to_bytes(2, "big") + segment
+
+
+class OCRConflict(Exception):
+    pass
+
+
+def write_ocr(path, blocks, expected_revision):
+    temporary = None
+    try:
+        with path.open("rb") as source:
+            original = os.fstat(source.fileno())
+            if _file_revision(original) != expected_revision:
+                raise OCRConflict
+
+            payload = _read_payload(source)
+            document = {"v": 1, "d": {}, "n": []} if payload is None else _parse_ocr_document(payload)
+            document["b"] = blocks
+            segments = list(_ocr_segments(document))
+
+            with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as output:
+                temporary = Path(output.name)
+                source.seek(0)
+                output.write(_read_exact(source, 2))
+                source.seek(0)
+
+                for marker, segment, start, end in _jpeg_header(source):
+                    if not _is_ocr_segment(marker, segment):
+                        source.seek(start)
+                        output.write(_read_exact(source, end - start))
+
+                output.writelines(segments)
+                copyfileobj(source, output)
+                os.fchmod(output.fileno(), S_IMODE(original.st_mode))
+                output.flush()
+                os.fsync(output.fileno())
+
+        if _file_revision(path.stat()) != expected_revision:
+            raise OCRConflict
+
+        temporary.replace(path)
+        return _file_revision(path.stat())
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 # =============================================================================
@@ -560,7 +663,8 @@ templates = Jinja2Templates(env=Environment(
 
 def viewer_page(request):
     query = normalize(request.query_params.get("q", "")[:MAX_QUERY_LENGTH])
-    matches, highlights = search(query)
+    with _OCR_LOCK:
+        matches, highlights = search(query)
 
     filename = request.query_params.get("file")
     current = ids_by_path.get(filename) or ids_by_filename.get(filename)
@@ -617,11 +721,126 @@ async def catalog_data(_request):
     return JSONResponse(catalog)
 
 
+def ocr_response(blocks, revision):
+    return JSONResponse(
+        {"width": _OCR_SCALE, "height": _OCR_SCALE, "blocks": blocks, "revision": revision},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def ocr_data(request):
     key = request.path_params["key"]
     if key not in paths:
         raise HTTPException(404)
-    return JSONResponse({"width": 10000, "height": 10000, "blocks": ocr_blocks(key)})
+
+    path = SCHEMATIC / paths[key]
+    try:
+        with _OCR_LOCK:
+            revision = _file_revision(path.stat())
+            blocks = _read_ocr_blocks(path)
+            if revision != _file_revision(path.stat()):
+                raise HTTPException(409)
+    except FileNotFoundError:
+        raise HTTPException(404) from None
+    except (ValueError, RecursionError, zlib.error):
+        raise HTTPException(422) from None
+
+    return ocr_response(blocks, revision)
+
+
+def _is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _can_edit_ocr(request):
+    if not request.client or not _is_loopback(request.client.host):
+        return False
+
+    try:
+        host = urlsplit(f"//{request.headers.get('host', '')}")
+        if not host.hostname or not _is_loopback(host.hostname):
+            return False
+
+        origin = request.headers.get("origin")
+        if origin is not None:
+            source = urlsplit(origin)
+            return source.scheme == request.url.scheme and source.netloc == host.netloc
+    except ValueError:
+        return False
+
+    return True
+
+
+def _save_ocr(key, data):
+    if not isinstance(data, dict):
+        raise ValueError("invalid OCR update")
+
+    blocks = data.get("blocks")
+    revision = data.get("revision")
+    if not isinstance(blocks, list) or not isinstance(revision, str):
+        raise ValueError("invalid OCR update")
+
+    encoded_blocks = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            raise ValueError("invalid OCR block")
+        bbox, text = block.get("bbox"), block.get("text")
+        _validate_ocr_block(bbox, text)
+        encoded_blocks.append([*bbox, text])
+
+    root = SCHEMATIC.resolve()
+    path = root / paths[key]
+    if path.resolve() != path:
+        raise PermissionError("not a regular catalog path")
+
+    with _OCR_LOCK:
+        revision = write_ocr(path, encoded_blocks, revision)
+        ocr_blocks.cache_clear()
+        search_index.cache_clear()
+        term_matches.cache_clear()
+        search.cache_clear()
+
+    return ocr_response(_document_blocks({"b": encoded_blocks}), revision)
+
+
+async def update_ocr(request):
+    if not _can_edit_ocr(request):
+        raise HTTPException(403)
+
+    key = request.path_params["key"]
+    if key not in paths:
+        raise HTTPException(404)
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(415)
+
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _LIMIT:
+            raise HTTPException(413)
+        body.extend(chunk)
+
+    try:
+        data = json.loads(body, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+        return await run_in_threadpool(_save_ocr, key, data)
+    except OCRConflict:
+        raise HTTPException(409) from None
+    except FileNotFoundError:
+        raise HTTPException(404) from None
+    except (ValueError, RecursionError, zlib.error):
+        raise HTTPException(400) from None
+    except OSError:
+        raise HTTPException(500) from None
+
+
+async def ocr_endpoint(request):
+    if request.method == "PUT":
+        return await update_ocr(request)
+    return await run_in_threadpool(ocr_data, request)
 
 
 routes = [
@@ -635,7 +854,7 @@ routes.extend([
     Route("/", viewer_page),
     Route("/index.html", viewer_page),
     Route("/catalog.json", catalog_data),
-    Route("/ocr/{key}.json", ocr_data),
+    Route("/ocr/{key}.json", ocr_endpoint, methods=["GET", "PUT"]),
 ])
 
 if SCHEMATIC.is_dir():

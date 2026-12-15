@@ -18,6 +18,19 @@ const variantSelect = document.querySelector('#variant');
 const zoomIn = document.querySelector('#zoom-in');
 const zoomOut = document.querySelector('#zoom-out');
 const reset = document.querySelector('#reset');
+const workspace = document.querySelector('.workspace');
+const editOcr = document.querySelector('#edit-ocr');
+const ocrToolbar = document.querySelector('#ocr-toolbar');
+const ocrPreview = document.querySelector('#ocr-preview');
+const ocrDraw = document.querySelector('#ocr-draw');
+const ocrSave = document.querySelector('#ocr-save');
+const ocrExit = document.querySelector('#ocr-exit');
+const ocrStatus = document.querySelector('#ocr-status');
+const ocrTools = document.querySelector('#ocr-tools');
+const ocrHoverText = document.querySelector('#ocr-hover-text');
+const ocrOriginal = document.querySelector('#ocr-original');
+const ocrDialog = document.querySelector('#ocr-dialog');
+const ocrInput = document.querySelector('#ocr-input');
 
 const searchDelay = 180;
 const minScale = 0.25;
@@ -47,6 +60,17 @@ let renderedQuery = '';
 let renderedFile;
 let previousSchematic;
 let highlightedIndices = new Set();
+let ocrData;
+let editor;
+let rectangle;
+let hoverIndex;
+let hoverTimer;
+let textDraft;
+let viewUrl = location.href;
+let viewPosition = history.state?.viewerPosition ?? 0;
+let restoringHistory = false;
+
+history.replaceState({ ...history.state, viewerPosition: viewPosition }, '');
 
 function positionTextPopup() {
   if (textPopup.hidden || !popupSource) return;
@@ -105,6 +129,7 @@ function updateControls() {
   zoomIn.disabled = sheet.hidden || scale >= maxScale;
   zoomOut.disabled = sheet.hidden || scale <= minScale;
   reset.disabled = sheet.hidden;
+  editOcr.disabled = sheet.hidden || typeof ocrData?.revision !== 'string';
 }
 
 function render() {
@@ -120,11 +145,13 @@ function fit() {
     Math.max(1, viewport.clientWidth - sheetPadding * 2) / naturalWidth,
     Math.max(1, viewport.clientHeight - sheetPadding * 2) / naturalHeight,
     1,
+    editor?.fitRatio ?? 1,
   );
 
   sheet.style.width = `${naturalWidth * ratio}px`;
   sheet.style.height = `${naturalHeight * ratio}px`;
   positionTextPopup();
+  positionOcrTools();
 }
 
 function setView(view) {
@@ -133,16 +160,23 @@ function setView(view) {
 }
 
 function resetView() {
+  if (editor) {
+    cancelRectangle();
+    hideOcrTools();
+    editor.fitRatio = 1;
+    fit();
+  }
   setView(defaultView);
   saveView();
 }
 
 function zoom(factor, anchorX = 0, anchorY = 0, wheelTime = -Infinity) {
-  if (sheet.hidden) return;
+  if (sheet.hidden || rectangle) return;
   const next = Math.max(minScale, Math.min(maxScale, scale * factor));
   if (next === scale) return;
 
   hideText();
+  hideOcrTools();
   const ratio = next / scale;
   x = anchorX + (x - anchorX) * ratio;
   y = anchorY + (y - anchorY) * ratio;
@@ -161,7 +195,7 @@ function validTextBox(box, width, height) {
 }
 
 function syncHighlights() {
-  if (!ocrBlocksByIndex.size) return;
+  if (editor || !ocrBlocksByIndex.size) return;
   const result = list.querySelector(`button[data-schematic="${CSS.escape(selection.logicalId)}"][data-matches]`);
   const matchesById = JSON.parse(result?.dataset.matches ?? '{}');
   const matches = new Set((Object.hasOwn(matchesById, selection.id) ? matchesById[selection.id] : []).map(String));
@@ -176,25 +210,29 @@ function syncHighlights() {
 
 function renderTextLayer(blocks, width, height) {
   const fragment = document.createDocumentFragment();
+  ocrBlocksByIndex.clear();
+  highlightedIndices.clear();
 
   for (const [index, entry] of blocks.entries()) {
     const { bbox, text } = entry ?? {};
-    if (typeof text !== 'string' || !text.trim() || !validTextBox(bbox, width, height)) continue;
+    if (typeof text !== 'string' || (!editor && !text.trim()) || !validTextBox(bbox, width, height)) continue;
 
-    const [left, top, right, bottom] = bbox;
     const block = document.createElement('button');
     block.type = 'button';
     block.className = 'text-block';
     block.dataset.ocrIndex = index;
     ocrBlocksByIndex.set(block.dataset.ocrIndex, block);
-    block.setAttribute('aria-label', text);
-    block.style.left = `${left / width * 100}%`;
-    block.style.top = `${top / height * 100}%`;
-    block.style.width = `${(right - left) / width * 100}%`;
-    block.style.height = `${(bottom - top) / height * 100}%`;
+    block.setAttribute('aria-label', text.trim() ? text : 'Пустая рамка OCR');
+    placeOcrBox(block, bbox, width, height);
     block.innerHTML = '<svg aria-hidden="true"><rect width="100%" height="100%" vector-effect="non-scaling-stroke"/></svg>';
+    if (editor?.preview) block.append(ocrPreviewText(text));
+    block.addEventListener('focus', () => {
+      if (editor && !editor.drawing && !editor.saving) showOcrTools(block);
+    });
     block.addEventListener('click', event => {
-      if (!event.detail) showText(block, true);
+      if (event.detail) return;
+      if (editor) editBlock(index);
+      else showText(block, true);
     });
     fragment.append(block);
   }
@@ -203,9 +241,373 @@ function renderTextLayer(blocks, width, height) {
   syncHighlights();
 }
 
+// OCR editing
+
+function placeOcrBox(element, [left, top, right, bottom], width, height) {
+  element.style.left = `${left / width * 100}%`;
+  element.style.top = `${top / height * 100}%`;
+  element.style.width = `${(right - left) / width * 100}%`;
+  element.style.height = `${(bottom - top) / height * 100}%`;
+}
+
+let previewMeasure;
+function ocrPreviewText(text) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const preview = document.createElementNS(ns, 'svg');
+  preview.classList.add('ocr-preview-text');
+  preview.setAttribute('aria-hidden', 'true');
+  previewMeasure ??= document.createElement('canvas').getContext('2d');
+  previewMeasure.font = '16px sans-serif';
+  const lines = text.replaceAll('\t', '    ').split(/\r\n?|\n/);
+  let width = 1;
+  for (const [index, line] of lines.entries()) {
+    const metrics = previewMeasure.measureText(line);
+    width = Math.max(width, metrics.width, Math.max(0, metrics.actualBoundingBoxLeft) + metrics.actualBoundingBoxRight);
+    const row = document.createElementNS(ns, 'text');
+    row.setAttribute('x', '5');
+    row.setAttribute('y', 18 + index * 20);
+    row.textContent = line;
+    preview.append(row);
+  }
+  preview.setAttribute('viewBox', `0 0 ${Math.ceil(width) + 10} ${lines.length * 20 + 6}`);
+  return preview;
+}
+
+function renderEditor() {
+  hideOcrTools();
+  renderTextLayer(editor.blocks, ocrData.width, ocrData.height);
+  updateEditorControls();
+}
+
+function editorStatus(message = '') {
+  ocrStatus.textContent = message;
+  ocrStatus.hidden = !message;
+}
+
+function updateEditorControls() {
+  ocrPreview.querySelector('#ocr-preview-label').textContent = editor.preview ? 'Текст OCR' : 'Оригинал';
+  ocrPreview.setAttribute('aria-pressed', String(editor.preview));
+  ocrDraw.setAttribute('aria-pressed', String(editor.drawing));
+  ocrSave.disabled = !editor.dirty || editor.saving;
+  ocrExit.disabled = editor.saving;
+  ocrDraw.disabled = editor.saving;
+}
+
+function startEditor(moveFocus = true) {
+  if (editOcr.disabled || editor || !ocrData) return;
+  hideText();
+  showFilename(false);
+  editor = {
+    blocks: structuredClone(ocrData.blocks),
+    fitRatio: sheet.offsetWidth ? parseFloat(sheet.style.width) / image.naturalWidth : 1,
+    dirty: false, saving: false, preview: false, drawing: false,
+  };
+  workspace.classList.add('editing-ocr');
+  ocrToolbar.hidden = false;
+  editorStatus();
+  renderEditor();
+  if (moveFocus) ocrPreview.focus();
+}
+
+function canLeaveEditor() {
+  if (editor.saving) return false;
+  if (!editor.dirty && !hasTextDraft()) return true;
+  return confirm('Есть несохранённые изменения OCR. Выйти без сохранения?');
+}
+
+function closeEditor(restoreFocus = true) {
+  cancelRectangle();
+  if (ocrDialog.open) ocrDialog.close();
+  textDraft = undefined;
+  hideOcrTools();
+  editor = undefined;
+  syncUnloadWarning();
+  workspace.classList.remove('editing-ocr');
+  viewport.classList.remove('drawing-ocr');
+  ocrToolbar.hidden = true;
+  renderTextLayer(ocrData.blocks, ocrData.width, ocrData.height);
+  if (restoreFocus) editOcr.focus();
+}
+
+function markEditorDirty() {
+  editor.dirty = true;
+  syncUnloadWarning();
+  renderEditor();
+}
+
+function hasTextDraft() {
+  return ocrDialog.open && textDraft && ocrInput.value !== textDraft.original;
+}
+
+function warnBeforeUnload(event) {
+  event.preventDefault();
+  event.returnValue = true;
+}
+
+function syncUnloadWarning() {
+  if (editor?.dirty || editor?.saving || hasTextDraft()) window.addEventListener('beforeunload', warnBeforeUnload);
+  else window.removeEventListener('beforeunload', warnBeforeUnload);
+}
+
+function toggleOcrPreview() {
+  editor.preview = !editor.preview;
+  renderEditor();
+}
+
+function toggleOcrDrawing() {
+  if (editor.saving) return;
+  editor.drawing = !editor.drawing;
+  cancelRectangle();
+  hideOcrTools();
+  viewport.classList.toggle('drawing-ocr', editor.drawing);
+  updateEditorControls();
+}
+
+function ocrPoint(clientX, clientY) {
+  const { left, top, width, height } = sheet.getBoundingClientRect();
+  return [
+    Math.round(Math.max(0, Math.min(1, (clientX - left) / width)) * ocrData.width),
+    Math.round(Math.max(0, Math.min(1, (clientY - top) / height)) * ocrData.height),
+  ];
+}
+
+function startRectangle(event) {
+  const { left, top, right, bottom } = sheet.getBoundingClientRect();
+  if (rectangle || event.clientX < left || event.clientX > right ||
+      event.clientY < top || event.clientY > bottom) return false;
+  const element = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  element.classList.add('ocr-new-box');
+  element.innerHTML = '<rect width="100%" height="100%" vector-effect="non-scaling-stroke"/>';
+  rectangle = {
+    id: event.pointerId, x: event.clientX, y: event.clientY, element,
+    start: ocrPoint(event.clientX, event.clientY),
+  };
+  textLayer.append(element);
+  updateRectangle(event);
+  viewport.setPointerCapture(rectangle.id);
+  return true;
+}
+
+function updateRectangle(event) {
+  const [a, b] = rectangle.start;
+  const [c, d] = ocrPoint(event.clientX, event.clientY);
+  const bbox = [Math.min(a, c), Math.min(b, d), Math.max(a, c), Math.max(b, d)];
+  placeOcrBox(rectangle.element, bbox, ocrData.width, ocrData.height);
+  return bbox;
+}
+
+function cancelRectangle() {
+  if (!rectangle) return;
+  const { id, element } = rectangle;
+  rectangle = undefined;
+  if (viewport.hasPointerCapture(id)) viewport.releasePointerCapture(id);
+  element.remove();
+}
+
+function showOcrTools(block) {
+  clearTimeout(hoverTimer);
+  const index = Number(block.dataset.ocrIndex);
+  if (hoverIndex === index) return;
+  hoverIndex = index;
+  const { text, bbox: [left, top, right, bottom] } = editor.blocks[index];
+  ocrHoverText.hidden = editor.preview;
+  ocrHoverText.textContent = text;
+  ocrOriginal.hidden = !editor.preview;
+  if (editor.preview) {
+    const crop = ocrOriginal.firstElementChild;
+    if (crop.src !== image.src) crop.src = image.src;
+    const ratio = (right - left) / ocrData.width * image.naturalWidth /
+      ((bottom - top) / ocrData.height * image.naturalHeight);
+    ocrOriginal.style.aspectRatio = ratio;
+    ocrOriginal.style.setProperty('--ocr-crop-ratio', ratio);
+    crop.style.width = `${ocrData.width / (right - left) * 100}%`;
+    crop.style.height = `${ocrData.height / (bottom - top) * 100}%`;
+    crop.style.left = `${-left / (right - left) * 100}%`;
+    crop.style.top = `${-top / (bottom - top) * 100}%`;
+  }
+  ocrTools.hidden = false;
+  positionOcrTools(block);
+}
+
+function positionOcrTools(block = ocrBlocksByIndex.get(String(hoverIndex))) {
+  if (ocrTools.hidden || !block) return;
+  const bounds = viewport.getBoundingClientRect();
+  const anchor = block.getBoundingClientRect();
+  const height = ocrTools.offsetHeight;
+  const width = ocrTools.offsetWidth;
+  const left = (anchor.left + anchor.right - width) / 2 - bounds.left;
+  const below = anchor.bottom - bounds.top + 4;
+  const top = below + height <= bounds.height - 8 ? below : anchor.top - bounds.top - height - 4;
+  ocrTools.style.left = `${Math.max(8, Math.min(bounds.width - width - 8, left))}px`;
+  ocrTools.style.top = `${Math.max(8, Math.min(bounds.height - height - 8, top))}px`;
+}
+
+function scheduleHideOcrTools() {
+  if (hoverIndex === undefined || ocrTools.contains(document.activeElement)) return;
+  clearTimeout(hoverTimer);
+  hoverTimer = setTimeout(hideOcrTools, 240);
+}
+
+function hideOcrTools() {
+  clearTimeout(hoverTimer);
+  hoverIndex = undefined;
+  ocrTools.hidden = true;
+}
+
+function editBlock(index, bbox) {
+  if (!editor || editor.saving || ocrDialog.open || index === undefined || (editor.drawing && index !== null)) return;
+  const original = index === null ? '' : editor.blocks[index].text;
+  textDraft = { index, bbox, original };
+  ocrInput.value = original;
+  ocrInput.setCustomValidity('');
+  hideOcrTools();
+  ocrDialog.showModal();
+  ocrInput.focus();
+  ocrInput.select();
+}
+
+async function saveOcr() {
+  if (!editor?.dirty || editor.saving) return;
+  const id = selection.id;
+  editor.saving = true;
+  cancelRectangle();
+  hideOcrTools();
+  updateEditorControls();
+  syncUnloadWarning();
+  editorStatus('Сохранение…');
+  try {
+    const response = await fetch(`ocr/${encodeURIComponent(id)}.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ blocks: editor.blocks, revision: ocrData.revision }),
+    });
+    if (!response.ok) {
+      if (response.status === 409) {
+        editorStatus('Конфликт: OCR уже изменён на сервере. Ваши изменения остались в редакторе.');
+      } else if (response.status === 400) {
+        editorStatus('Сервер не принял данные OCR. Проверьте текст и рамки.');
+      } else if (response.status === 403) {
+        editorStatus('Сервер запретил сохранение. При локальном запуске откройте редактор через localhost.');
+      } else {
+        editorStatus(`Не удалось сохранить OCR (HTTP ${response.status}).`);
+      }
+      return;
+    }
+    const data = await response.json();
+    if (typeof data.revision !== 'string' || !Array.isArray(data.blocks) ||
+        data.width !== 10000 || data.height !== 10000) throw new Error('Invalid OCR response');
+    ocrData = data;
+    editor.blocks = structuredClone(data.blocks);
+    editor.dirty = false;
+    renderEditor();
+    editorStatus('Изменения сохранены.');
+    clearTimeout(searchTimer);
+    searchController?.abort();
+    refreshResults(searchInput.value.trim());
+  } catch {
+    editorStatus('Не удалось подтвердить сохранение OCR. Ваши изменения остались в редакторе.');
+  } finally {
+    editor.saving = false;
+    updateEditorControls();
+    syncUnloadWarning();
+  }
+}
+
+async function toggleEditor() {
+  if (!editor) {
+    startEditor(false);
+    return;
+  }
+  if (editor.saving) return;
+
+  const activeEditor = editor;
+  if (editor.dirty) await saveOcr();
+  if (editor === activeEditor && !editor.dirty) closeEditor(false);
+}
+
+editOcr.addEventListener('click', () => startEditor());
+ocrPreview.addEventListener('click', toggleOcrPreview);
+ocrDraw.addEventListener('click', toggleOcrDrawing);
+ocrSave.addEventListener('click', saveOcr);
+ocrExit.addEventListener('click', () => { if (canLeaveEditor()) closeEditor(); });
+viewport.addEventListener('pointerleave', scheduleHideOcrTools);
+ocrTools.addEventListener('pointerenter', () => clearTimeout(hoverTimer));
+ocrTools.addEventListener('pointerleave', scheduleHideOcrTools);
+ocrTools.addEventListener('focusin', () => clearTimeout(hoverTimer));
+ocrTools.addEventListener('focusout', () => queueMicrotask(scheduleHideOcrTools));
+document.querySelector('#ocr-edit-block').addEventListener('click', () => editBlock(hoverIndex));
+document.querySelector('#ocr-delete-block').addEventListener('click', () => {
+  if (!editor || editor.saving || hoverIndex === undefined || !confirm('Удалить рамку OCR?')) return;
+  editor.blocks.splice(hoverIndex, 1);
+  markEditorDirty();
+  ocrDraw.focus();
+});
+document.querySelector('#ocr-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const { index, bbox } = textDraft;
+  const text = ocrInput.value;
+  if (!text.trim()) {
+    ocrInput.setCustomValidity('Введите текст OCR.');
+    ocrInput.reportValidity();
+    return;
+  }
+  ocrDialog.close();
+  if (index !== null && text === editor.blocks[index].text) return;
+  if (index === null) editor.blocks.push({ bbox, text });
+  else editor.blocks[index] = { ...editor.blocks[index], text };
+  markEditorDirty();
+});
+ocrInput.addEventListener('input', () => {
+  ocrInput.setCustomValidity('');
+  syncUnloadWarning();
+});
+document.querySelector('#ocr-cancel').addEventListener('click', () => ocrDialog.close());
+ocrDialog.addEventListener('close', () => {
+  if (ocrDialog.open) return;
+  const index = textDraft?.index;
+  textDraft = undefined;
+  syncUnloadWarning();
+  if (editor && !ocrDialog.open) {
+    const target = ocrBlocksByIndex.get(String(index)) ?? ocrDraw;
+    target.focus({ preventScroll: true });
+  }
+});
+document.addEventListener('keydown', event => {
+  if (ocrDialog.open || event.isComposing || event.altKey || event.ctrlKey || event.metaKey ||
+      event.target.closest('input, textarea, select, [contenteditable]')) return;
+
+  const key = event.key.toLowerCase();
+
+  if (event.code === 'KeyE' || key === 'e') {
+    if (editor || !editOcr.disabled) {
+      event.preventDefault();
+      if (!event.repeat) toggleEditor();
+    }
+    return;
+  }
+
+  if (!editor) return;
+  if (event.key === 'Escape') {
+    if (rectangle || editor.drawing) toggleOcrDrawing();
+    else if (!event.repeat && canLeaveEditor()) closeEditor(false);
+    return;
+  }
+  if (!event.shiftKey && (event.code === 'KeyS' || key === 's')) {
+    event.preventDefault();
+    if (!event.repeat) saveOcr();
+  } else if (event.code === 'KeyR' || key === 'r') {
+    event.preventDefault();
+    if (!event.repeat) toggleOcrPreview();
+  } else if (event.code === 'KeyC' || key === 'c') {
+    event.preventDefault();
+    if (!event.repeat) toggleOcrDrawing();
+  }
+});
+
 function stopOcr() {
   ocrController?.abort();
   ocrController = null;
+  ocrData = undefined;
   hideText();
   textLayer.replaceChildren();
   ocrBlocksByIndex.clear();
@@ -220,11 +622,14 @@ async function loadOcr(id) {
     const response = await fetch(`ocr/${encodeURIComponent(id)}.json`, { cache: 'no-store', signal });
     if (!response.ok) return;
 
-    const { blocks, width, height } = await response.json();
+    const data = await response.json();
+    const { blocks, width, height } = data;
     if (signal.aborted || selection?.id !== id || !Array.isArray(blocks) ||
       !Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) return;
 
+    ocrData = data;
     renderTextLayer(blocks, width, height);
+    updateControls();
   } catch {
     // The image remains usable without an OCR overlay.
   }
@@ -240,8 +645,14 @@ function saveView(replace = false) {
   url.searchParams.set('zoom', scale);
   if (url.href === location.href) return;
 
-  if (replace) history.replaceState(history.state, '', url);
-  else history.pushState(history.state, '', url);
+  writeViewUrl(url, replace);
+}
+
+function writeViewUrl(url, replace) {
+  const state = { ...history.state, viewerPosition: replace ? viewPosition : ++viewPosition };
+  if (replace) history.replaceState(state, '', url);
+  else history.pushState(state, '', url);
+  viewUrl = location.href;
 }
 
 function viewNumber(params, name, fallback) {
@@ -261,6 +672,12 @@ function restoreView() {
   if (!next) return;
 
   const changed = next !== selection;
+  if (changed && editor) {
+    if (!canLeaveEditor()) return false;
+    closeEditor(false);
+  }
+  cancelRectangle();
+  hideOcrTools();
   openSchematic(next);
   setView(file !== null && !requested ? defaultView : {
     x: viewNumber(params, 'x', defaultView.x),
@@ -368,7 +785,7 @@ async function refreshResults(query) {
   else url.searchParams.delete('q');
 
   try {
-    const response = await fetch(url, { signal: controller.signal });
+    const response = await fetch(url, { cache: 'no-store', signal: controller.signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const html = await response.text();
     if (controller.signal.aborted) return;
@@ -403,7 +820,7 @@ function updateSearch({ delay = 0, save = false } = {}) {
       const url = new URL(location.href);
       if (query) url.searchParams.set('q', query);
       else url.searchParams.delete('q');
-      if (location.href !== url.href) history.replaceState(history.state, '', url);
+      if (location.href !== url.href) writeViewUrl(url, true);
     }
     if (query !== renderedQuery || (query && renderedFile !== new URLSearchParams(location.search).get('file'))) {
       refreshResults(query);
@@ -419,6 +836,13 @@ list.addEventListener('scroll', () => {
 
 function selectSchematic(entry) {
   if (!entry || (selection === entry && image.hasAttribute('src'))) return;
+  if (editor) {
+    if (!canLeaveEditor()) {
+      variantSelect.value = selection.id;
+      return;
+    }
+    closeEditor(false);
+  }
   if (drag) endDrag(drag.id);
   const changed = selection !== entry;
   openSchematic(entry);
@@ -452,8 +876,24 @@ clearSearch.addEventListener('click', () => {
   updateSearch({ save: true });
   searchInput.focus();
 });
-window.addEventListener('popstate', () => {
-  restoreView();
+window.addEventListener('popstate', event => {
+  if (restoringHistory) {
+    restoringHistory = false;
+    return;
+  }
+  const position = event.state?.viewerPosition;
+  if (restoreView() === false) {
+    // Return to the existing entry without deleting the Forward history.
+    if (Number.isInteger(position) && position !== viewPosition) {
+      restoringHistory = true;
+      history.go(viewPosition - position);
+    } else {
+      writeViewUrl(viewUrl, true);
+    }
+    return;
+  }
+  viewPosition = position ?? viewPosition;
+  viewUrl = location.href;
   searchInput.value = pageQuery();
   updateSearch();
 });
@@ -518,8 +958,9 @@ function textBlockAt(clientX, clientY) {
 }
 
 viewport.addEventListener('pointerdown', event => {
-  if (sheet.hidden || drag || event.button !== 0) return;
+  if (sheet.hidden || drag || rectangle || event.button !== 0) return;
   event.preventDefault();
+  if (editor?.drawing && !editor.saving && startRectangle(event)) return;
   drag = {
     id: event.pointerId,
     x: event.clientX,
@@ -535,10 +976,20 @@ function pointerDistance(event) {
 }
 
 viewport.addEventListener('pointermove', event => {
+  if (rectangle?.id === event.pointerId) {
+    updateRectangle(event);
+    return;
+  }
+  if (!drag && editor && !editor.drawing && !editor.saving && !ocrDialog.open) {
+    const block = textBlockAt(event.clientX, event.clientY);
+    if (block) showOcrTools(block);
+    else scheduleHideOcrTools();
+  }
   if (drag?.id !== event.pointerId) return;
   if (!drag.moved) {
     if (pointerDistance(event) < dragThreshold) return;
     hideText();
+    hideOcrTools();
     const transform = new DOMMatrixReadOnly(getComputedStyle(sheet).transform);
     x = transform.e;
     y = transform.f;
@@ -563,17 +1014,32 @@ function endDrag(id, save = true) {
 }
 
 viewport.addEventListener('pointerup', event => {
+  if (rectangle?.id === event.pointerId) {
+    const bbox = updateRectangle(event);
+    const drawn = Math.hypot(event.clientX - rectangle.x, event.clientY - rectangle.y) >= dragThreshold;
+    cancelRectangle();
+    if (drawn && validTextBox(bbox, ocrData.width, ocrData.height)) editBlock(null, bbox);
+    return;
+  }
   if (drag?.id !== event.pointerId) return;
   const { block, moved } = drag;
   const clicked = !moved && pointerDistance(event) < dragThreshold;
   const hit = clicked && textBlockAt(event.clientX, event.clientY);
   endDrag(event.pointerId);
-  if (hit && hit === block) showText(block);
-  else if (clicked) hideText();
+  if (hit && hit === block) {
+    if (editor) editBlock(Number(block.dataset.ocrIndex));
+    else showText(block);
+  } else if (clicked) {
+    hideText();
+    hideOcrTools();
+  }
 });
 
 for (const type of ['pointercancel', 'lostpointercapture']) {
-  viewport.addEventListener(type, event => endDrag(event.pointerId));
+  viewport.addEventListener(type, event => {
+    if (rectangle?.id === event.pointerId) cancelRectangle();
+    endDrag(event.pointerId);
+  });
 }
 
 new ResizeObserver(fit).observe(viewport);
