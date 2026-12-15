@@ -10,6 +10,7 @@ const schematicsByFilename = new Map();
 const schematicsByPath = new Map();
 const variantsById = new Map();
 const schematicsById = new Map();
+const ocrDotsById = new Map();
 
 let selection;
 let previousSchematic;
@@ -45,6 +46,33 @@ function resolveVariant({ schematic, variant }) {
   return active ?? variantsById.get(schematic)?.[0];
 }
 
+function rememberOcrDots(results) {
+  for (const button of results.querySelectorAll('button[data-schematic]')) {
+    ocrDotsById.set(button.dataset.schematic, button.querySelector('.ocr-dot')?.cloneNode(true));
+  }
+}
+
+function updateOcrDot(logicalId, status) {
+  const label = {
+    missing: 'Нет распознанного текста',
+    partial: 'OCR не завершён',
+    complete: 'OCR завершён',
+  }[status];
+  if (!label) return;
+
+  const dot = document.createElement('span');
+  dot.className = `ocr-dot ocr-dot-${status}`;
+  dot.setAttribute('role', 'img');
+  dot.setAttribute('aria-label', label);
+  dot.title = label;
+  ocrDotsById.set(logicalId, dot);
+
+  for (const button of list.querySelectorAll(`button[data-schematic="${CSS.escape(logicalId)}"]`)) {
+    button.querySelector('.ocr-dot')?.remove();
+    button.append(dot.cloneNode(true));
+  }
+}
+
 function syncSelection(scroll = false) {
   let previous = list.querySelector('#previous-schematic');
   const buttons = [...list.querySelectorAll('button[data-schematic]')]
@@ -65,6 +93,8 @@ function syncSelection(scroll = false) {
     button.dataset.schematic = previousSchematic.logicalId;
     button.dataset.variant = previousSchematic.id;
     button.textContent = previousSchematic.label;
+    const dot = ocrDotsById.get(previousSchematic.logicalId);
+    if (dot) button.append(dot.cloneNode(true));
     buttons.unshift(button);
   }
 
@@ -257,6 +287,7 @@ let searchTimer;
 let searchController;
 let renderedQuery = '';
 let renderedFile;
+let searchNeedsRefresh = false;
 
 function showSearchStatus(message = '') {
   searchStatus.textContent = message;
@@ -282,9 +313,11 @@ async function refreshResults(query) {
     if (!results) throw new Error('Missing search results');
 
     const scrollTop = query === renderedQuery ? list.scrollTop : 0;
+    rememberOcrDots(results);
     list.replaceChildren(...results.childNodes);
     renderedQuery = query;
     renderedFile = file;
+    searchNeedsRefresh = false;
     syncSelection();
     syncHighlights();
     list.scrollTop = scrollTop;
@@ -311,7 +344,8 @@ function updateSearch({ delay = 0, save = false } = {}) {
       else url.searchParams.delete('q');
       if (location.href !== url.href) writeViewUrl(url, true);
     }
-    if (query !== renderedQuery || (query && renderedFile !== new URLSearchParams(location.search).get('file'))) {
+    if (searchNeedsRefresh || query !== renderedQuery ||
+        (query && renderedFile !== new URLSearchParams(location.search).get('file'))) {
       refreshResults(query);
     }
   };
@@ -321,16 +355,16 @@ function updateSearch({ delay = 0, save = false } = {}) {
 
 function invalidateSearch() {
   // Saved blocks can have different indices even when the query is unchanged.
-  if (renderedQuery) {
-    list.replaceChildren();
-    syncSelection();
+  for (const button of list.querySelectorAll('[data-matches]')) {
+    delete button.dataset.matches;
   }
-  renderedQuery = undefined;
+  searchNeedsRefresh = true;
   syncHighlights();
   updateSearch({ save: true });
 }
 
 function initSearch() {
+  rememberOcrDots(list);
   renderedQuery = pageQuery();
   renderedFile = new URLSearchParams(location.search).get('file');
   searchInput.value = renderedQuery;
@@ -1291,6 +1325,7 @@ function onEditorKey(event) {
   }
   if (!event.shiftKey && (event.code === 'KeyS' || key === 's')) {
     event.preventDefault();
+    updateOcrDot(selection.logicalId, data.status);
     if (!event.repeat) saveOcr();
   } else if (event.code === 'KeyR' || key === 'r') {
     event.preventDefault();

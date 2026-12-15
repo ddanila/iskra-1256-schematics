@@ -209,12 +209,27 @@ button, .search-field, #variant, #ocr-status {
 }
 
 #schematics button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   width: 100%;
   min-height: 40px;
   padding: 9px 12px;
   text-align: left;
   overflow-wrap: anywhere;
 }
+
+.ocr-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.ocr-dot-missing { background: #d65c56; }
+.ocr-dot-partial { background: #d39a26; }
+.ocr-dot-complete { background: #388a57; }
 
 #schematics button[aria-current="true"] {
   border-color: var(--ink);

@@ -371,10 +371,15 @@ def read_blocks(path):
         return []
 
 
-def _read_ocr_blocks(path):
+def _read_ocr_document(path):
     with open(path, "rb") as stream:
         payload = _read_payload(stream)
-    return [] if payload is None else _document_blocks(_parse_ocr_document(payload))
+    return None if payload is None else _parse_ocr_document(payload)
+
+
+def _read_ocr_blocks(path):
+    document = _read_ocr_document(path)
+    return _document_blocks(document) if document is not None else []
 
 
 def _file_revision(stat):
@@ -669,14 +674,46 @@ templates = Jinja2Templates(env=Environment(
 ))
 
 
+@cache
+def variant_ocr_status(key):
+    try:
+        document = _read_ocr_document(SCHEMATIC / paths[key])
+    except (OSError, ValueError, RecursionError, zlib.error):
+        return "missing"
+
+    if document is None:
+        return "missing"
+
+    texts = [block[4].strip() for block in document["b"]]
+    if not any(texts):
+        return "missing"
+    notes = (note.strip() for note in document["n"])
+    has_notes = any(note and not re.fullmatch(r"Непроверенные фрагменты: \d+\.", note) for note in notes)
+    if any(not text or "?" in text for text in texts) or has_notes:
+        return "partial"
+
+    return ""
+
+
+def schematic_ocr_status(logical_id):
+    statuses = {variant_ocr_status(key) for key in variants_by_id[logical_id]}
+    if statuses == {"missing"}:
+        return "missing"
+    return "partial" if any(statuses) else "complete"
+
+
 def viewer_page(request):
     query = normalize(request.query_params.get("q", "")[:MAX_QUERY_LENGTH])
-    with _OCR_LOCK:
-        matches, highlights = search(query)
-
     filename = request.query_params.get("file")
     current = ids_by_path.get(filename) or ids_by_filename.get(filename)
     current_logical = logical_by_id.get(current)
+
+    with _OCR_LOCK:
+        matches, highlights = search(query)
+        visible = {logical_by_id[key] for ids in matches.values() for key in ids}
+        if current_logical:
+            visible.add(current_logical)
+        ocr_statuses = {logical: schematic_ocr_status(logical) for logical in visible}
 
     results = {}
     selected_variants = {}
@@ -707,6 +744,7 @@ def viewer_page(request):
             "variants_by_id": variants_by_id,
             "selected_variants": selected_variants,
             "highlights": highlights,
+            "ocr_statuses": ocr_statuses,
             "previous": previous,
             "max_query_length": MAX_QUERY_LENGTH,
         },
@@ -729,11 +767,11 @@ async def catalog_data(_request):
     return JSONResponse(catalog)
 
 
-def ocr_response(blocks, revision):
-    return JSONResponse(
-        {"width": _OCR_SCALE, "height": _OCR_SCALE, "blocks": blocks, "revision": revision},
-        headers={"Cache-Control": "no-store"},
-    )
+def ocr_response(blocks, revision, status=None):
+    data = {"width": _OCR_SCALE, "height": _OCR_SCALE, "blocks": blocks, "revision": revision}
+    if status is not None:
+        data["status"] = status
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
 def ocr_data(request):
@@ -746,6 +784,7 @@ def ocr_data(request):
         with _OCR_LOCK:
             revision = _file_revision(path.stat())
             blocks = _read_ocr_blocks(path)
+            status = schematic_ocr_status(logical_by_id[key])
             if revision != _file_revision(path.stat()):
                 raise HTTPException(409)
     except FileNotFoundError:
@@ -753,7 +792,7 @@ def ocr_data(request):
     except (ValueError, RecursionError, zlib.error):
         raise HTTPException(422) from None
 
-    return ocr_response(blocks, revision)
+    return ocr_response(blocks, revision, status)
 
 
 def _is_loopback(host):
@@ -811,11 +850,13 @@ def _save_ocr(key, data):
 
         # Search highlights refer to block indices, which may change after an edit.
         ocr_blocks.cache_clear()
+        variant_ocr_status.cache_clear()
         search_index.cache_clear()
         term_matches.cache_clear()
         search.cache_clear()
+        status = schematic_ocr_status(logical_by_id[key])
 
-    return ocr_response(_document_blocks({"b": encoded_blocks}), revision)
+    return ocr_response(_document_blocks({"b": encoded_blocks}), revision, status)
 
 
 async def update_ocr(request):

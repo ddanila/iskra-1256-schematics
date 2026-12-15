@@ -29,7 +29,16 @@
           {% endfor %}
         {% endif %}
         {% set preferred = selected_variants.get(id) %}
-        <li><button type="button" data-schematic="{{ id }}"{% if preferred %} data-variant="{{ preferred }}"{% endif %}{% if matches %} data-matches="{{ matches | tojson | forceescape }}"{% endif %}>{{ labels[id] }}</button></li>
+        {% set ocr_status = ocr_statuses.get(id) %}
+        <li>
+          <button type="button" data-schematic="{{ id }}"{% if preferred %} data-variant="{{ preferred }}"{% endif %}{% if matches %} data-matches="{{ matches | tojson | forceescape }}"{% endif %}>
+            <span class="schematic-label">{{ labels[id] }}</span>
+            {% if ocr_status %}
+              {% set status_label = {'missing': 'Нет распознанного текста', 'partial': 'OCR не завершён', 'complete': 'OCR завершён'}[ocr_status] %}
+              <span class="ocr-dot ocr-dot-{{ ocr_status }}" role="img" aria-label="{{ status_label }}" title="{{ status_label }}"></span>
+            {% endif %}
+          </button>
+        </li>
       {% endmacro %}
       <div id="schematics">
         {% if previous %}
