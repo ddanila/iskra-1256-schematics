@@ -112,23 +112,31 @@ button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
   padding: 12px;
   display: grid;
   align-content: start;
-  gap: 18px;
+  gap: 14px;
   overflow: auto;
 }
 
 #schematics h2 {
-  margin: 8px 0 12px;
+  margin: 6px 0;
+  line-height: 1.2;
   padding: 0 2px;
   color: var(--ink);
   font-size: 1.05em;
   font-weight: 700;
 }
 
+.section-revision {
+  display: block;
+  color: var(--muted);
+  font-size: 0.9em;
+  font-weight: 400;
+}
+
 #schematics ul {
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 8px;
+  gap: 6px;
   list-style: none;
 }
 
@@ -272,29 +280,13 @@ button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
   rotate: 225deg;
 }
 
-.popup-content {
+#popup-text {
   min-width: 0;
   align-self: stretch;
   padding: 4px 6px;
   overflow: auto;
   overflow-wrap: anywhere;
-}
-
-#popup-text { white-space: pre-wrap; }
-#component-source:not([hidden]) {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 4px;
-}
-
-#component-source svg {
-  flex: none;
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.5;
+  white-space: pre-wrap;
 }
 
 #close-popup {
@@ -325,11 +317,29 @@ button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
   pointer-events: none;
 }
 
-.filename-display {
-  position: relative;
+.schematic-heading:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
   margin-inline-end: auto;
   pointer-events: auto;
+}
+
+.filename-display {
+  position: relative;
+  min-width: 0;
+}
+
+#variant {
+  flex: none;
+  height: var(--control-size);
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  background: white;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 
 #filename {

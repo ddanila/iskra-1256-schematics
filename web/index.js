@@ -10,10 +10,11 @@ const textLayer = document.querySelector('#text-layer');
 const status = document.querySelector('#status');
 const textPopup = document.querySelector('#text-popup');
 const popupText = document.querySelector('#popup-text');
-const componentSource = document.querySelector('#component-source');
 const closePopup = document.querySelector('#close-popup');
 const filenameButton = document.querySelector('#filename');
 const filenamePopup = document.querySelector('#filename-popup');
+const schematicHeading = document.querySelector('.schematic-heading');
+const variantSelect = document.querySelector('#variant');
 const zoomIn = document.querySelector('#zoom-in');
 const zoomOut = document.querySelector('#zoom-out');
 const reset = document.querySelector('#reset');
@@ -26,9 +27,10 @@ const sheetPadding = 16;
 const dragThreshold = 5;
 const wheelHistoryInterval = 200;
 const schematicsByFilename = new Map();
+const schematicsByPath = new Map();
+const variantsById = new Map();
 const schematicsById = new Map();
 const ocrBlocksByIndex = new Map();
-const popupsByBlock = new WeakMap();
 const defaultView = { x: 0, y: 0, scale: 1 };
 
 let selection;
@@ -42,8 +44,9 @@ let lastWheelTime = -Infinity;
 let searchTimer;
 let searchController;
 let renderedQuery = '';
+let renderedFile;
+let previousSchematic;
 let highlightedIndices = new Set();
-let tableRow = [];
 
 function positionTextPopup() {
   if (textPopup.hidden || !popupSource) return;
@@ -73,28 +76,9 @@ function positionTextPopup() {
 function showText(block, keyboard = false) {
   popupSource = block;
   textPopup.hidden = false;
-  const popup = popupsByBlock.get(block);
-  popupText.textContent = popup?.text ?? block.getAttribute('aria-label');
-  setComponentSource(popup);
+  popupText.textContent = block.getAttribute('aria-label');
   if (keyboard) textPopup.focus({ preventScroll: true });
   positionTextPopup();
-}
-
-function setComponentSource(popup) {
-  const source = schematicsById.get(popup?.tableSheetId);
-  componentSource.hidden = !source;
-  if (!source) {
-    componentSource.removeAttribute('href');
-    componentSource.onclick = null;
-    return;
-  }
-
-  componentSource.href = tableRowUrl(source, popup.row);
-  componentSource.onclick = event => {
-    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    navigateToTable(source, popup.row);
-  };
 }
 
 function hideText(restoreFocus = false) {
@@ -102,7 +86,6 @@ function hideText(restoreFocus = false) {
   textPopup.hidden = true;
   popupText.textContent = '';
   popupSource = null;
-  setComponentSource();
 }
 
 function showFilename(open) {
@@ -141,38 +124,7 @@ function fit() {
 
   sheet.style.width = `${naturalWidth * ratio}px`;
   sheet.style.height = `${naturalHeight * ratio}px`;
-  centerTable();
   positionTextPopup();
-}
-
-function centerTable() {
-  if (!tableRow.length || drag?.moved || sheet.hidden) return;
-  const boxes = tableRow.map(index => ocrBlocksByIndex.get(String(index))).filter(Boolean);
-  if (!boxes.length) return;
-
-  const left = Math.min(...boxes.map(box => box.offsetLeft));
-  const right = Math.max(...boxes.map(box => box.offsetLeft + box.offsetWidth));
-  const top = Math.min(...boxes.map(box => box.offsetTop));
-  const bottom = Math.max(...boxes.map(box => box.offsetTop + box.offsetHeight));
-  const horizontalScale = viewport.clientWidth * 0.85 / Math.max(1, right - left);
-  const verticalScale = viewport.clientHeight * 0.75 / Math.max(1, bottom - top);
-  const nextScale = Math.max(minScale, Math.min(8, horizontalScale, verticalScale));
-  setView({
-    x: (sheet.offsetWidth - left - right) * nextScale / 2,
-    y: (sheet.offsetHeight - top - bottom) * nextScale / 2,
-    scale: nextScale,
-  });
-}
-
-function navigateToTable(source, indices) {
-  hideText();
-  viewport.focus({ preventScroll: true });
-  const changed = selection !== source;
-  openSchematic(source);
-  if (changed) setView(defaultView);
-  syncSelection(changed);
-  saveView(false, indices);
-  centerTable();
 }
 
 function setView(view) {
@@ -200,18 +152,19 @@ function zoom(factor, anchorX = 0, anchorY = 0, wheelTime = -Infinity) {
   lastWheelTime = wheelTime;
 }
 
-function validTextBox(box, imageWidth, imageHeight) {
+function validTextBox(box, width, height) {
   if (!Array.isArray(box) || box.length !== 4 || !box.every(Number.isFinite)) return false;
 
-  const [left, top, width, height] = box;
-  return left >= 0 && top >= 0 && width > 0 && height > 0 &&
-    left + width <= imageWidth && top + height <= imageHeight;
+  const [left, top, right, bottom] = box;
+  return left >= 0 && top >= 0 && right > left && bottom > top &&
+    right <= width && bottom <= height;
 }
 
 function syncHighlights() {
   if (!ocrBlocksByIndex.size) return;
-  const result = selection && list.querySelector(`button[data-schematic="${CSS.escape(selection.id)}"][data-matches]`);
-  const matches = new Set(result?.dataset.matches.split(' '));
+  const result = list.querySelector(`button[data-schematic="${CSS.escape(selection.logicalId)}"][data-matches]`);
+  const matchesById = JSON.parse(result?.dataset.matches ?? '{}');
+  const matches = new Set((Object.hasOwn(matchesById, selection.id) ? matchesById[selection.id] : []).map(String));
   for (const index of highlightedIndices) {
     if (!matches.has(index)) ocrBlocksByIndex.get(index)?.classList.remove('search-match');
   }
@@ -221,26 +174,24 @@ function syncHighlights() {
   highlightedIndices = matches;
 }
 
-function renderTextLayer(blocks, popups) {
-  const { naturalWidth, naturalHeight } = image;
+function renderTextLayer(blocks, width, height) {
   const fragment = document.createDocumentFragment();
 
   for (const [index, entry] of blocks.entries()) {
-    const { box, text } = entry ?? {};
-    if (typeof text !== 'string' || !text.trim() || !validTextBox(box, naturalWidth, naturalHeight)) continue;
+    const { bbox, text } = entry ?? {};
+    if (typeof text !== 'string' || !text.trim() || !validTextBox(bbox, width, height)) continue;
 
-    const [left, top, width, height] = box;
+    const [left, top, right, bottom] = bbox;
     const block = document.createElement('button');
     block.type = 'button';
     block.className = 'text-block';
     block.dataset.ocrIndex = index;
     ocrBlocksByIndex.set(block.dataset.ocrIndex, block);
-    if (popups?.[index]) popupsByBlock.set(block, popups[index]);
     block.setAttribute('aria-label', text);
-    block.style.left = `${left / naturalWidth * 100}%`;
-    block.style.top = `${top / naturalHeight * 100}%`;
-    block.style.width = `${width / naturalWidth * 100}%`;
-    block.style.height = `${height / naturalHeight * 100}%`;
+    block.style.left = `${left / width * 100}%`;
+    block.style.top = `${top / height * 100}%`;
+    block.style.width = `${(right - left) / width * 100}%`;
+    block.style.height = `${(bottom - top) / height * 100}%`;
     block.innerHTML = '<svg aria-hidden="true"><rect width="100%" height="100%" vector-effect="non-scaling-stroke"/></svg>';
     block.addEventListener('click', event => {
       if (!event.detail) showText(block, true);
@@ -255,7 +206,6 @@ function renderTextLayer(blocks, popups) {
 function stopOcr() {
   ocrController?.abort();
   ocrController = null;
-  tableRow = [];
   hideText();
   textLayer.replaceChildren();
   ocrBlocksByIndex.clear();
@@ -270,42 +220,24 @@ async function loadOcr(id) {
     const response = await fetch(`ocr/${encodeURIComponent(id)}.json`, { cache: 'no-store', signal });
     if (!response.ok) return;
 
-    const data = await response.json();
-    if (signal.aborted || data?.id !== id || data.file !== schematicsById.get(id)?.path) return;
+    const { blocks, width, height } = await response.json();
+    if (signal.aborted || selection?.id !== id || !Array.isArray(blocks) ||
+      !Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) return;
 
-    const { blocks, imageSize, popups } = data;
-    if (!Array.isArray(blocks) || imageSize?.[0] !== image.naturalWidth ||
-      imageSize?.[1] !== image.naturalHeight) return;
-
-    renderTextLayer(blocks, popups);
-    centerTable();
+    renderTextLayer(blocks, width, height);
   } catch {
     // The image remains usable without an OCR overlay.
   }
 }
 
-function tableRowUrl(source, row) {
+function saveView(replace = false) {
+  lastWheelTime = -Infinity;
   const url = new URL(location.href);
-  url.searchParams.set('file', source.filename);
-  url.searchParams.set('row', row.join(','));
-  for (const param of ['x', 'y', 'zoom']) url.searchParams.delete(param);
-  return url;
-}
-
-function currentViewUrl() {
-  const url = new URL(location.href);
-  url.searchParams.set('file', selection.filename);
+  url.searchParams.set('file', selection.path);
   url.searchParams.delete('row');
   url.searchParams.set('x', x);
   url.searchParams.set('y', y);
   url.searchParams.set('zoom', scale);
-  return url;
-}
-
-function saveView(replace = false, row = []) {
-  tableRow = row;
-  lastWheelTime = -Infinity;
-  const url = row.length ? tableRowUrl(selection, row) : currentViewUrl();
   if (url.href === location.href) return;
 
   if (replace) history.replaceState(history.state, '', url);
@@ -323,64 +255,75 @@ function restoreView() {
   hideText();
   lastWheelTime = -Infinity;
   const params = new URLSearchParams(location.search);
-  const filename = params.get('file');
-  const requested = schematicsByFilename.get(filename);
-  const next = requested ?? schematicsByFilename.values().next().value;
+  const file = params.get('file');
+  const requested = schematicsByPath.get(file) ?? schematicsByFilename.get(file);
+  const next = requested ?? variantsById.values().next().value?.[0];
   if (!next) return;
 
   const changed = next !== selection;
   openSchematic(next);
-  const rowParam = params.get('row');
-  const hasTableRow = requested && /^\d{1,5}(,\d{1,5}){0,15}$/.test(rowParam);
-  tableRow = hasTableRow ? rowParam.split(',') : [];
-  setView(filename !== null && !requested ? defaultView : {
+  setView(file !== null && !requested ? defaultView : {
     x: viewNumber(params, 'x', defaultView.x),
     y: viewNumber(params, 'y', defaultView.y),
     scale: Math.max(minScale, Math.min(maxScale, viewNumber(params, 'zoom', defaultView.scale))),
   });
-  centerTable();
   syncSelection(changed);
+  syncHighlights();
 }
 
 function openSchematic(next) {
   if (selection === next && image.hasAttribute('src')) return;
 
+  if (selection?.logicalId !== next.logicalId) {
+    const variants = variantsById.get(next.logicalId);
+    variantSelect.replaceChildren(...variants.map((variant, index) =>
+      new Option(`Вариант ${index + 1}`, variant.id)));
+    variantSelect.hidden = variants.length < 2;
+  }
   selection = next;
+  variantSelect.value = next.id;
   filenameButton.textContent = next.label;
   filenamePopup.textContent = next.label;
-  filenameButton.parentElement.hidden = false;
+  schematicHeading.hidden = false;
   showFilename(false);
   stopOcr();
   showStatus('Загрузка схемы…');
   image.alt = next.label;
-  image.src = next.path.split('/').map(encodeURIComponent).join('/');
+  image.src = `schematic/${next.path.split('/').map(encodeURIComponent).join('/')}`;
 }
 
-function indexSchematics({ files, pathsById }) {
-  for (const id of Object.values(files).flat()) {
-    if (schematicsById.has(id)) continue;
-    const path = pathsById[id];
+function indexSchematics({ pathsById, variantsById: catalogVariants, labelsById }) {
+  for (const [logicalId, ids] of Object.entries(catalogVariants)) {
+    const label = labelsById[logicalId];
+    const variants = ids.map(id => {
+      const path = pathsById[id];
+      const entry = { id, logicalId, path, label };
+      schematicsById.set(id, entry);
+      return entry;
+    });
+    if (variants.length) variantsById.set(logicalId, variants);
+  }
+  for (const [id, path] of Object.entries(pathsById)) {
+    const entry = schematicsById.get(id);
+    if (!entry) continue;
+    schematicsByPath.set(path, entry);
     const filename = path.split('/').at(-1);
-    const entry = { id, path, filename, label: filename.replace(/\.[^.]+$/, '') };
-    schematicsById.set(id, entry);
-    schematicsByFilename.set(filename, entry);
+    schematicsByFilename.set(filename, schematicsByFilename.has(filename) ? null : entry);
   }
 
-  if (schematicsByFilename.size) {
+  if (variantsById.size) {
     restoreView();
-    if (!tableRow.length) saveView(true);
+    saveView(true);
   } else {
     showStatus('В каталоге нет схем.');
   }
 }
 
-let previousSchematic;
-
 function syncSelection(scroll = false) {
   let previous = list.querySelector('#previous-schematic');
   const buttons = [...list.querySelectorAll('button[data-schematic]')]
     .filter(button => !previous?.contains(button));
-  const inResults = entry => buttons.some(button => button.dataset.schematic === entry.id);
+  const inResults = entry => buttons.some(button => button.dataset.schematic === entry.logicalId);
 
   if (selection && !inResults(selection)) previousSchematic = selection;
   if (!previousSchematic || inResults(previousSchematic)) {
@@ -393,14 +336,15 @@ function syncSelection(scroll = false) {
       list.prepend(previous);
     }
     const button = previous.querySelector('button');
-    button.dataset.schematic = previousSchematic.id;
+    button.dataset.schematic = previousSchematic.logicalId;
+    button.dataset.variant = previousSchematic.id;
     button.textContent = previousSchematic.label;
     buttons.unshift(button);
   }
 
   let active;
   for (const button of buttons) {
-    if (button.dataset.schematic === selection?.id) {
+    if (button.dataset.schematic === selection?.logicalId) {
       button.setAttribute('aria-current', 'true');
       active ??= button;
     } else {
@@ -419,6 +363,7 @@ async function refreshResults(query) {
   const controller = new AbortController();
   searchController = controller;
   const url = new URL(location.href);
+  const file = url.searchParams.get('file');
   if (query) url.searchParams.set('q', query);
   else url.searchParams.delete('q');
 
@@ -430,11 +375,13 @@ async function refreshResults(query) {
     const page = new DOMParser().parseFromString(html, 'text/html');
     const results = page.querySelector('#schematics');
     if (!results) throw new Error('Missing search results');
+    const scrollTop = query === renderedQuery ? list.scrollTop : 0;
     list.replaceChildren(...results.childNodes);
     renderedQuery = query;
+    renderedFile = file;
     syncSelection();
     syncHighlights();
-    list.scrollTop = 0;
+    list.scrollTop = scrollTop;
     showSearchStatus();
   } catch {
     if (!controller.signal.aborted) showSearchStatus('Не удалось обновить результаты.');
@@ -458,7 +405,9 @@ function updateSearch({ delay = 0, save = false } = {}) {
       else url.searchParams.delete('q');
       if (location.href !== url.href) history.replaceState(history.state, '', url);
     }
-    if (query !== renderedQuery) refreshResults(query);
+    if (query !== renderedQuery || (query && renderedFile !== new URLSearchParams(location.search).get('file'))) {
+      refreshResults(query);
+    }
   };
   if (delay) searchTimer = setTimeout(apply, delay);
   else apply();
@@ -468,15 +417,28 @@ list.addEventListener('scroll', () => {
   searchForm.classList.toggle('scrolled', list.scrollTop > 0);
 });
 
-list.addEventListener('click', event => {
-  const entry = schematicsById.get(event.target.closest('button[data-schematic]')?.dataset.schematic);
+function selectSchematic(entry) {
   if (!entry || (selection === entry && image.hasAttribute('src'))) return;
   if (drag) endDrag(drag.id);
   const changed = selection !== entry;
   openSchematic(entry);
   syncSelection();
-  if (changed) resetView();
+  if (changed) {
+    resetView();
+    updateSearch({ save: true });
+  }
+}
+
+list.addEventListener('click', event => {
+  const button = event.target.closest('button[data-schematic]');
+  if (!button) return;
+  const { schematic, variant } = button.dataset;
+  const preferred = schematicsById.get(variant);
+  selectSchematic(preferred?.logicalId === schematic ? preferred :
+    selection?.logicalId === schematic ? selection : variantsById.get(schematic)?.[0]);
 });
+
+variantSelect.addEventListener('change', () => selectSchematic(schematicsById.get(variantSelect.value)));
 
 searchInput.addEventListener('input', event => {
   if (!event.isComposing) updateSearch({ delay: searchDelay, save: true });
@@ -492,10 +454,8 @@ clearSearch.addEventListener('click', () => {
 });
 window.addEventListener('popstate', () => {
   restoreView();
-  if (searchInput.value.trim() !== pageQuery()) {
-    searchInput.value = pageQuery();
-    updateSearch();
-  }
+  searchInput.value = pageQuery();
+  updateSearch();
 });
 
 image.addEventListener('load', () => {
@@ -618,6 +578,7 @@ for (const type of ['pointercancel', 'lostpointercapture']) {
 
 new ResizeObserver(fit).observe(viewport);
 renderedQuery = pageQuery();
+renderedFile = new URLSearchParams(location.search).get('file');
 searchInput.value = renderedQuery;
 clearSearch.disabled = !renderedQuery;
 try {
