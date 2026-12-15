@@ -429,6 +429,7 @@ function updateControls() {
 
 function render() {
   sheet.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+  sheet.style.setProperty('--ocr-handle-size', `${12 / scale}px`);
   updateControls();
 }
 
@@ -559,9 +560,10 @@ function onPointerDown(event) {
   flushWheel();
   if (editor?.drawing && !editor.saving && startRectangle(event)) return;
 
-  const block = textBlockAt(event.clientX, event.clientY);
-  if (block && editor && !editor.drawing && !editor.saving) {
-    startBlockMove(event, block);
+  const handle = event.target.closest('.ocr-resize-handle');
+  const block = handle?.closest('.text-block') ?? textBlockAt(event.clientX, event.clientY);
+  if (block && editor && !editor.drawing && !editor.mergeSelection && !editor.saving) {
+    startBlockMove(event, block, Boolean(handle));
     return;
   }
 
@@ -588,7 +590,7 @@ function onPointerMove(event) {
     updateRectangle(event);
     return;
   }
-  if (!drag && editor && !editor.drawing && !editor.saving && !ocrDialog.open) {
+  if (!drag && editor && !editor.drawing && !editor.mergeSelection && !editor.saving && !ocrDialog.open) {
     const block = textBlockAt(event.clientX, event.clientY);
     if (block) showOcrTools(block);
     else scheduleHideOcrTools();
@@ -794,12 +796,19 @@ function renderTextLayer(blocks, width, height) {
     block.type = 'button';
     block.className = 'text-block';
     block.classList.toggle('ocr-uncertain', text.includes('?'));
+    if (editor?.mergeSelection) markMergeBlock(block, editor.mergeSelection.has(index));
     block.dataset.ocrIndex = index;
     ocrBlocksByIndex.set(block.dataset.ocrIndex, block);
     block.setAttribute('aria-label', text.trim() ? text : 'Пустая рамка OCR');
     placeOcrBox(block, bbox, width, height);
     block.innerHTML = '<svg aria-hidden="true"><rect width="100%" height="100%" vector-effect="non-scaling-stroke"/></svg>';
-    if (editor?.preview) showBlockPreview(block, text);
+    if (editor) {
+      const handle = document.createElement('span');
+      handle.className = 'ocr-resize-handle';
+      handle.setAttribute('aria-hidden', 'true');
+      block.append(handle);
+      if (editor.preview) showBlockPreview(block, text);
+    }
     fragment.append(block);
   }
 
@@ -862,7 +871,8 @@ function textBlockAt(clientX, clientY) {
 }
 
 function activateBlock(block, keyboard = false) {
-  if (editor) editBlock(Number(block.dataset.ocrIndex));
+  if (editor?.mergeSelection) selectMergeBlock(block);
+  else if (editor) editBlock(Number(block.dataset.ocrIndex));
   else showText(block, keyboard);
 }
 
@@ -891,7 +901,7 @@ function initOcrLayer() {
     const block = event.target.closest('.text-block');
     if (!block) return;
     revealBlock(block);
-    if (editor && !editor.drawing && !editor.saving) showOcrTools(block);
+    if (editor && !editor.drawing && !editor.mergeSelection && !editor.saving) showOcrTools(block);
   });
   textLayer.addEventListener('click', event => {
     // Pointer clicks use overlap-aware hit testing on pointerup.
@@ -907,6 +917,8 @@ const editOcr = document.querySelector('#edit-ocr');
 const ocrToolbar = document.querySelector('#ocr-toolbar');
 const ocrPreview = document.querySelector('#ocr-preview');
 const ocrDraw = document.querySelector('#ocr-draw');
+const ocrMerge = document.querySelector('#ocr-merge');
+const ocrMergeLabel = document.querySelector('#ocr-merge-label');
 const ocrSave = document.querySelector('#ocr-save');
 const ocrExit = document.querySelector('#ocr-exit');
 const ocrStatus = document.querySelector('#ocr-status');
@@ -937,7 +949,11 @@ function updateEditorControls() {
   ocrPreview.querySelector('#ocr-preview-label').textContent = editor.preview ? 'Текст OCR' : 'Оригинал';
   ocrPreview.setAttribute('aria-pressed', String(editor.preview));
   ocrDraw.setAttribute('aria-pressed', String(editor.drawing));
-  ocrSave.disabled = !editor.dirty || editor.saving;
+  ocrMerge.setAttribute('aria-pressed', String(Boolean(editor.mergeSelection)));
+  ocrMergeLabel.textContent = editor.mergeSelection
+    ? `Объединить (${editor.mergeSelection.size})` : 'Объединить рамки';
+  ocrMerge.disabled = editor.saving;
+  ocrSave.disabled = !editor.dirty || editor.saving || Boolean(editor.mergeSelection);
   ocrExit.disabled = editor.saving;
   ocrDraw.disabled = editor.saving;
 }
@@ -992,7 +1008,7 @@ function closeEditor(restoreFocus) {
   editor = undefined;
   syncUnloadWarning();
   workspace.classList.remove('editing-ocr');
-  viewport.classList.remove('drawing-ocr');
+  viewport.classList.remove('drawing-ocr', 'merging-ocr');
   ocrToolbar.hidden = true;
   renderTextLayer(ocrData.blocks, ocrData.width, ocrData.height);
   if (restoreFocus) editOcr.focus({ preventScroll: true });
@@ -1033,6 +1049,7 @@ function toggleOcrPreview() {
 
 function toggleOcrDrawing() {
   if (editor.saving) return;
+  if (editor.mergeSelection) stopMerge();
   editor.drawing = !editor.drawing;
   cancelBlockMove();
   cancelRectangle();
@@ -1041,20 +1058,88 @@ function toggleOcrDrawing() {
   updateEditorControls();
 }
 
+function markMergeBlock(block, selected) {
+  block.classList.toggle('ocr-merge-selected', selected);
+  block.setAttribute('aria-pressed', String(selected));
+}
+
+function selectMergeBlock(block) {
+  const index = Number(block.dataset.ocrIndex);
+  const selected = editor.mergeSelection;
+  if (selected.has(index)) selected.delete(index);
+  else selected.add(index);
+  markMergeBlock(block, selected.has(index));
+  updateEditorControls();
+}
+
+function stopMerge() {
+  for (const block of ocrBlocksByIndex.values()) {
+    block.classList.remove('ocr-merge-selected');
+    block.removeAttribute('aria-pressed');
+  }
+  editor.mergeSelection = undefined;
+  viewport.classList.remove('merging-ocr');
+  editorStatus();
+  updateEditorControls();
+}
+
+function mergeBlocks() {
+  if (editor.saving) return;
+  if (!editor.mergeSelection) {
+    if (editor.drawing) toggleOcrDrawing();
+    cancelBlockMove();
+    hideOcrTools();
+    editor.mergeSelection = new Set();
+    viewport.classList.add('merging-ocr');
+    for (const block of ocrBlocksByIndex.values()) markMergeBlock(block, false);
+    editorStatus('Выберите две или больше рамок. M объединяет, Esc отменяет.');
+    updateEditorControls();
+    return;
+  }
+
+  const selected = editor.mergeSelection;
+  if (selected.size < 2) return;
+
+  const indices = [...selected].sort((first, second) => first - second);
+  const first = indices[0];
+  const bbox = [...editor.blocks[first].bbox];
+  const texts = [];
+  for (const index of indices) {
+    const { bbox: [left, top, right, bottom], text } = editor.blocks[index];
+    bbox[0] = Math.min(bbox[0], left);
+    bbox[1] = Math.min(bbox[1], top);
+    bbox[2] = Math.max(bbox[2], right);
+    bbox[3] = Math.max(bbox[3], bottom);
+    if (text.trim()) texts.push(text.trim());
+  }
+
+  stopMerge();
+  mutateBlocks(blocks => {
+    blocks[first] = { bbox, text: texts.join(' ') };
+    for (const index of indices.slice(1).reverse()) blocks.splice(index, 1);
+  });
+}
+
 function offsetBox([left, top, right, bottom], dx, dy) {
   const offsetX = Math.max(-left, Math.min(ocrData.width - right, dx));
   const offsetY = Math.max(-top, Math.min(ocrData.height - bottom, dy));
   return [left + offsetX, top + offsetY, right + offsetX, bottom + offsetY];
 }
 
-function startBlockMove(event, block) {
+function resizeBox([left, top, right, bottom], dx, dy) {
+  return [left, top,
+    Math.max(left + 1, Math.min(ocrData.width, right + dx)),
+    Math.max(top + 1, Math.min(ocrData.height, bottom + dy))];
+}
+
+function startBlockMove(event, block, resize) {
   for (const animation of sheet.getAnimations()) animation.finish();
   const index = Number(block.dataset.ocrIndex);
   const { width, height } = sheet.getBoundingClientRect();
   blockMove = {
     id: event.pointerId, x: event.clientX, y: event.clientY,
     index, block, width, height, bbox: editor.blocks[index].bbox,
-    moved: false,
+    moved: false, resize,
   };
   viewport.setPointerCapture(blockMove.id);
 }
@@ -1070,7 +1155,8 @@ function updateBlockMove(event) {
     move.block.classList.add('moving-ocr-box');
   }
 
-  const bbox = offsetBox(move.bbox,
+  const changeBox = move.resize ? resizeBox : offsetBox;
+  const bbox = changeBox(move.bbox,
     Math.round(dx * ocrData.width / move.width),
     Math.round(dy * ocrData.height / move.height));
   placeOcrBox(move.block, bbox, ocrData.width, ocrData.height);
@@ -1090,11 +1176,11 @@ function cancelBlockMove() {
 
 function finishBlockMove(event) {
   const bbox = updateBlockMove(event);
-  const { block, index, moved, bbox: original } = blockMove;
+  const { block, index, moved, resize, bbox: original } = blockMove;
   cancelBlockMove();
 
   if (!moved) {
-    if (textBlockAt(event.clientX, event.clientY) === block) editBlock(index);
+    if (!resize && textBlockAt(event.clientX, event.clientY) === block) editBlock(index);
   } else if (bbox.some((coordinate, axis) => coordinate !== original[axis])) {
     mutateBlocks(blocks => { blocks[index] = { ...blocks[index], bbox }; });
   }
@@ -1204,7 +1290,7 @@ function editBlock(index, bbox) {
 }
 
 async function saveOcr() {
-  if (blockMove || !editor?.dirty || editor.saving) return;
+  if (blockMove || !editor?.dirty || editor.saving || editor.mergeSelection) return;
   const id = selection.id;
   editor.saving = true;
   cancelRectangle();
@@ -1239,6 +1325,7 @@ async function saveOcr() {
     renderEditor();
     editorStatus('Изменения сохранены.');
 
+    updateOcrDot(selection.logicalId, data.status);
     invalidateSearch();
   } catch {
     editorStatus('Не удалось подтвердить сохранение OCR. Ваши изменения остались в редакторе.');
@@ -1255,7 +1342,7 @@ async function toggleEditor() {
     startEditor(false);
     return;
   }
-  if (editor.saving) return;
+  if (editor.saving || editor.mergeSelection) return;
 
   const activeEditor = editor;
   const hadFocus = editorHasFocus();
@@ -1319,17 +1406,20 @@ function onEditorKey(event) {
   if (!editor) return;
   if (event.key === 'Escape') {
     if (blockMove) cancelBlockMove();
+    else if (editor.mergeSelection) stopMerge();
     else if (rectangle || editor.drawing) toggleOcrDrawing();
     else if (!event.repeat && canLeaveEditor()) exitEditor(editorHasFocus());
     return;
   }
   if (!event.shiftKey && (event.code === 'KeyS' || key === 's')) {
     event.preventDefault();
-    updateOcrDot(selection.logicalId, data.status);
     if (!event.repeat) saveOcr();
   } else if (event.code === 'KeyR' || key === 'r') {
     event.preventDefault();
     if (!event.repeat) toggleOcrPreview();
+  } else if (event.code === 'KeyM' || key === 'm') {
+    event.preventDefault();
+    if (!event.repeat) mergeBlocks();
   } else if (event.code === 'KeyC' || key === 'c') {
     event.preventDefault();
     if (!event.repeat) toggleOcrDrawing();
@@ -1340,6 +1430,7 @@ function initOcrEditor() {
   editOcr.addEventListener('click', () => startEditor());
   ocrPreview.addEventListener('click', toggleOcrPreview);
   ocrDraw.addEventListener('click', toggleOcrDrawing);
+  ocrMerge.addEventListener('click', mergeBlocks);
   ocrSave.addEventListener('click', saveOcr);
   ocrExit.addEventListener('click', () => { if (canLeaveEditor()) exitEditor(); });
   viewport.addEventListener('pointerleave', scheduleHideOcrTools);

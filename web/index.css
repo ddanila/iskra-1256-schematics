@@ -489,6 +489,34 @@ button, .search-field, #variant, #ocr-status {
 /* OCR preview and drawing */
 .editing-ocr .text-block { cursor: move; }
 .editing-ocr .moving-ocr-box { z-index: 1; cursor: grabbing; }
+
+.ocr-resize-handle {
+  position: absolute;
+  z-index: 1;
+  right: 0;
+  bottom: 0;
+  width: var(--ocr-handle-size, 12px);
+  height: var(--ocr-handle-size, 12px);
+  translate: 50% 50%;
+  background: var(--ocr-blue);
+  border: 1px solid white;
+  border-radius: 2px;
+  cursor: nwse-resize;
+  visibility: hidden;
+}
+
+#viewport:not(.drawing-ocr, .merging-ocr) .text-block:is(:hover, :focus-visible, .moving-ocr-box) > .ocr-resize-handle {
+  visibility: visible;
+}
+
+.merging-ocr .text-block { cursor: pointer; }
+.editing-ocr .text-block.ocr-merge-selected > svg:first-child {
+  fill: rgb(0 106 211 / 28%);
+  stroke: var(--ocr-blue);
+  stroke-width: 2px;
+  stroke-dasharray: 4 2;
+}
+
 .editing-ocr .text-block > svg, .ocr-new-box {
   fill: rgb(0 106 211 / 11%);
   stroke: var(--ocr-blue);
