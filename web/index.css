@@ -472,7 +472,8 @@ button, .search-field, #variant, #ocr-status {
 }
 
 /* OCR preview and drawing */
-.editing-ocr .text-block { cursor: pointer; }
+.editing-ocr .text-block { cursor: move; }
+.editing-ocr .moving-ocr-box { z-index: 1; cursor: grabbing; }
 .editing-ocr .text-block > svg, .ocr-new-box {
   fill: rgb(0 106 211 / 11%);
   stroke: var(--ocr-blue);

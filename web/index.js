@@ -162,6 +162,7 @@ function navigate(next, historyView) {
   }
   if (!historyView) flushWheel();
   if (drag) endDrag(drag.id, !historyView);
+  cancelBlockMove();
   cancelRectangle();
   hideOcrTools();
   hideText();
@@ -445,6 +446,7 @@ function expandedFit(frame) {
 function resetView() {
   flushWheel();
   hideText();
+  cancelBlockMove();
   cancelRectangle();
   hideOcrTools();
   if (editor) editor.expandedFit = true;
@@ -471,7 +473,7 @@ function commitZoom(replace = false) {
 }
 
 function zoomFromCenter(factor) {
-  if (sheet.hidden || rectangle) return;
+  if (sheet.hidden || rectangle || blockMove) return;
   flushWheel();
   const frame = sheetFrame.getBoundingClientRect();
   const bounds = viewport.getBoundingClientRect();
@@ -497,7 +499,7 @@ function flushWheel() {
 function onWheel(event) {
   if (sheet.hidden) return;
   event.preventDefault();
-  if (rectangle || restoringHistory) return;
+  if (rectangle || blockMove || restoringHistory) return;
 
   // Apply each anchor and clamp in order, but paint and write history once per frame.
   const time = event.timeStamp;
@@ -518,15 +520,22 @@ function onWheel(event) {
 }
 
 function onPointerDown(event) {
-  if (sheet.hidden || drag || rectangle || event.button !== 0) return;
+  if (sheet.hidden || drag || rectangle || blockMove || event.button !== 0) return;
   event.preventDefault();
   flushWheel();
   if (editor?.drawing && !editor.saving && startRectangle(event)) return;
+
+  const block = textBlockAt(event.clientX, event.clientY);
+  if (block && editor && !editor.drawing && !editor.saving) {
+    startBlockMove(event, block);
+    return;
+  }
+
   drag = {
     id: event.pointerId,
     x: event.clientX,
     y: event.clientY,
-    block: textBlockAt(event.clientX, event.clientY),
+    block,
     moved: false,
   };
   viewport.setPointerCapture(drag.id);
@@ -537,6 +546,10 @@ function pointerDistance(event) {
 }
 
 function onPointerMove(event) {
+  if (blockMove?.id === event.pointerId) {
+    updateBlockMove(event);
+    return;
+  }
   if (rectangle?.id === event.pointerId) {
     updateRectangle(event);
     return;
@@ -580,6 +593,10 @@ function endDrag(id, save = true) {
 }
 
 function onPointerUp(event) {
+  if (blockMove?.id === event.pointerId) {
+    finishBlockMove(event);
+    return;
+  }
   if (rectangle?.id === event.pointerId) {
     const bbox = updateRectangle(event);
     const drawn = Math.hypot(event.clientX - rectangle.x, event.clientY - rectangle.y) >= dragThreshold;
@@ -613,6 +630,7 @@ function initViewport() {
   viewport.addEventListener('pointerup', onPointerUp);
   for (const type of ['pointercancel', 'lostpointercapture']) {
     viewport.addEventListener(type, event => {
+      if (blockMove?.id === event.pointerId) cancelBlockMove();
       if (rectangle?.id === event.pointerId) cancelRectangle();
       endDrag(event.pointerId);
     });
@@ -865,6 +883,7 @@ const ocrDialog = document.querySelector('#ocr-dialog');
 const ocrInput = document.querySelector('#ocr-input');
 let editor;
 let rectangle;
+let blockMove;
 let hoverIndex;
 let hoverTimer;
 let textDraft;
@@ -931,6 +950,7 @@ function exitEditor(restoreFocus = true) {
 }
 
 function closeEditor(restoreFocus) {
+  cancelBlockMove();
   cancelRectangle();
   if (ocrDialog.open) ocrDialog.close();
   textDraft = undefined;
@@ -967,7 +987,7 @@ function syncUnloadWarning() {
 }
 
 function toggleOcrPreview() {
-  if (rectangle) return;
+  if (rectangle || blockMove) return;
   hideOcrTools();
   editor.preview = !editor.preview;
   for (const [index, block] of ocrBlocksByIndex) {
@@ -980,10 +1000,70 @@ function toggleOcrPreview() {
 function toggleOcrDrawing() {
   if (editor.saving) return;
   editor.drawing = !editor.drawing;
+  cancelBlockMove();
   cancelRectangle();
   hideOcrTools();
   viewport.classList.toggle('drawing-ocr', editor.drawing);
   updateEditorControls();
+}
+
+function offsetBox([left, top, right, bottom], dx, dy) {
+  const offsetX = Math.max(-left, Math.min(ocrData.width - right, dx));
+  const offsetY = Math.max(-top, Math.min(ocrData.height - bottom, dy));
+  return [left + offsetX, top + offsetY, right + offsetX, bottom + offsetY];
+}
+
+function startBlockMove(event, block) {
+  for (const animation of sheet.getAnimations()) animation.finish();
+  const index = Number(block.dataset.ocrIndex);
+  const { width, height } = sheet.getBoundingClientRect();
+  blockMove = {
+    id: event.pointerId, x: event.clientX, y: event.clientY,
+    index, block, width, height, bbox: editor.blocks[index].bbox,
+    moved: false,
+  };
+  viewport.setPointerCapture(blockMove.id);
+}
+
+function updateBlockMove(event) {
+  const move = blockMove;
+  const dx = event.clientX - move.x;
+  const dy = event.clientY - move.y;
+  if (!move.moved) {
+    if (Math.hypot(dx, dy) < dragThreshold) return move.bbox;
+    move.moved = true;
+    hideOcrTools();
+    move.block.classList.add('moving-ocr-box');
+  }
+
+  const bbox = offsetBox(move.bbox,
+    Math.round(dx * ocrData.width / move.width),
+    Math.round(dy * ocrData.height / move.height));
+  placeOcrBox(move.block, bbox, ocrData.width, ocrData.height);
+  return bbox;
+}
+
+function cancelBlockMove() {
+  if (!blockMove) return;
+  const { id, block, moved, bbox } = blockMove;
+  blockMove = undefined;
+  if (moved) {
+    block.classList.remove('moving-ocr-box');
+    placeOcrBox(block, bbox, ocrData.width, ocrData.height);
+  }
+  if (viewport.hasPointerCapture(id)) viewport.releasePointerCapture(id);
+}
+
+function finishBlockMove(event) {
+  const bbox = updateBlockMove(event);
+  const { block, index, moved, bbox: original } = blockMove;
+  cancelBlockMove();
+
+  if (!moved) {
+    if (textBlockAt(event.clientX, event.clientY) === block) editBlock(index);
+  } else if (bbox.some((coordinate, axis) => coordinate !== original[axis])) {
+    mutateBlocks(blocks => { blocks[index] = { ...blocks[index], bbox }; });
+  }
 }
 
 function ocrPoint(clientX, clientY) {
@@ -1090,7 +1170,7 @@ function editBlock(index, bbox) {
 }
 
 async function saveOcr() {
-  if (!editor?.dirty || editor.saving) return;
+  if (blockMove || !editor?.dirty || editor.saving) return;
   const id = selection.id;
   editor.saving = true;
   cancelRectangle();
@@ -1136,6 +1216,7 @@ async function saveOcr() {
 }
 
 async function toggleEditor() {
+  if (blockMove) return;
   if (!editor) {
     startEditor(false);
     return;
@@ -1148,6 +1229,20 @@ async function toggleEditor() {
   if (editor === activeEditor && !editor.dirty) {
     exitEditor(editorHasFocus() || (hadFocus && document.activeElement === document.body));
   }
+}
+
+function duplicateBlock() {
+  if (!editor || editor.saving || editor.drawing || blockMove || hoverIndex === undefined) return;
+  const { bbox, text } = editor.blocks[hoverIndex];
+  const { width, height } = sheet.getBoundingClientRect();
+  const stepX = Math.max(1, Math.round(12 * ocrData.width / width));
+  const stepY = Math.max(1, Math.round(12 * ocrData.height / height));
+  const copy = offsetBox(bbox,
+    bbox[2] < ocrData.width ? stepX : -stepX,
+    bbox[3] < ocrData.height ? stepY : -stepY);
+
+  mutateBlocks(blocks => blocks.push({ bbox: copy, text }));
+  ocrBlocksByIndex.get(String(editor.blocks.length - 1))?.focus({ preventScroll: true });
 }
 
 function deleteBlock() {
@@ -1189,7 +1284,8 @@ function onEditorKey(event) {
 
   if (!editor) return;
   if (event.key === 'Escape') {
-    if (rectangle || editor.drawing) toggleOcrDrawing();
+    if (blockMove) cancelBlockMove();
+    else if (rectangle || editor.drawing) toggleOcrDrawing();
     else if (!event.repeat && canLeaveEditor()) exitEditor(editorHasFocus());
     return;
   }
@@ -1217,6 +1313,7 @@ function initOcrEditor() {
   ocrTools.addEventListener('focusin', () => clearTimeout(hoverTimer));
   ocrTools.addEventListener('focusout', () => queueMicrotask(scheduleHideOcrTools));
   document.querySelector('#ocr-edit-block').addEventListener('click', () => editBlock(hoverIndex));
+  document.querySelector('#ocr-copy-block').addEventListener('click', duplicateBlock);
   document.querySelector('#ocr-delete-block').addEventListener('click', deleteBlock);
   document.querySelector('#ocr-form').addEventListener('submit', submitBlock);
   ocrInput.addEventListener('input', () => {
