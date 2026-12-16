@@ -5,5 +5,5 @@ __pycache__/
 *.py[cod]
 *.swp
 *~
-/schematic/
-/tests/
+/.ai/
+/.venv/

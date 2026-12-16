@@ -46,7 +46,7 @@ from werkzeug.http import parse_accept_header
 
 
 ROOT = Path(__file__).resolve().parent
-SCHEMATIC = ROOT / "schematic"
+SCHEMATIC = ROOT
 
 
 # =============================================================================
@@ -669,7 +669,7 @@ def search(query):
 MAX_QUERY_LENGTH = 160
 
 templates = Jinja2Templates(env=Environment(
-    loader=FileSystemLoader(ROOT / "web"),
+    loader=FileSystemLoader(ROOT),
     autoescape=select_autoescape(("html", "htm", "xml", "html.j2")),
 ))
 
@@ -897,8 +897,8 @@ async def ocr_endpoint(request):
 routes = [
     Route(url, partial(public_file, filename=filename))
     for url, filename in (
-        ("/index.css", "web/index.css"),
-        ("/index.js", "web/index.js"),
+        ("/index.css", "index.css"),
+        ("/index.js", "index.js"),
     )
 ]
 routes.extend([
